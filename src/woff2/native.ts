@@ -6,17 +6,20 @@
  *   - Deno / modern browsers: `CompressionStream('br')` if implemented
  *   - Caller override: `setBrotli({ compress, decompress })`
  *
+ * The decoder undoes the glyf/loca transform (spec section 5.1) and the
+ * optional hmtx transform (section 5.4), which is what real-world WOFF2
+ * files use. Font collections (ttcf) are refused.
+ *
  * The encoder defaults to WOFF2 null transforms (transformVersion=3 for
- * glyf/loca), which is permitted by the spec and accepted by browsers.
- * Compression ratios are lower than Google's transformed output, but
- * round-trip is correct.
+ * glyf/loca), which is permitted by the spec and accepted by browsers;
+ * `transformGlyf: true` applies the glyf/loca transform for a smaller file.
  */
 
 import { Reader } from '../io/reader'
 import { Writer } from '../io/writer'
-import { pad4 } from '../ttf/checksum'
+import { checkSum, pad4 } from '../ttf/checksum'
 import { WOFF2_SIGNATURE } from '../ttf/enum'
-import { decodeGlyfTransform, encodeGlyfTransform } from './transform'
+import { decodeGlyfTransform, decodeHmtxTransform, encodeGlyfTransform, readGlyfXMins } from './transform'
 
 // eslint-disable-next-line pickier/no-unused-vars
 export type BrotliCompressor = (data: Uint8Array) => Uint8Array | Promise<Uint8Array>
@@ -100,7 +103,7 @@ async function getDefaultDecompressor(): Promise<BrotliDecompressor | undefined>
   return undefined
 }
 
-// WOFF2 variable-length UIntBase128 encoding (spec §6.1.1)
+// WOFF2 variable-length UIntBase128 encoding (spec section 3, "Data types")
 function writeBase128(value: number, out: number[]): void {
   const bytes: number[] = []
   if (value === 0) { out.push(0); return }
@@ -118,8 +121,15 @@ function readBase128(bytes: Uint8Array, offset: number): { value: number, next: 
   let value = 0
   let i = offset
   for (let k = 0; k < 5; k++) {
+    if (i >= bytes.length)
+      throw new Error('WOFF2 table directory is truncated')
     const b = bytes[i++]
-    value = (value << 7) | (b & 0x7F)
+    // No leading zeros, and the value has to fit in 32 bits.
+    if (k === 0 && b === 0x80)
+      throw new Error('UIntBase128 has a leading zero')
+    if (value > 0x01FFFFFF)
+      throw new Error('UIntBase128 overflow')
+    value = value * 128 + (b & 0x7F)
     if ((b & 0x80) === 0) return { value, next: i }
   }
   throw new Error('UIntBase128 overflow')
@@ -162,9 +172,9 @@ function orderWoff2Tables<T extends { tag: string }>(entries: T[]): T[] {
 
 export interface EncodeWOFF2Options {
   /**
-   * Apply the WOFF2 §5.1 glyf/loca transform. Recovers space at the cost
-   * of a longer encode. Default `false` until the transformed stream is
-   * covered by browser-compatibility tests; ignored for CFF.
+   * Apply the WOFF2 glyf/loca transform (spec section 5.1), which makes
+   * the file smaller. Default `false`: glyf and loca are stored as they
+   * are (the null transform). Ignored for CFF fonts.
    */
   transformGlyf?: boolean
 }
@@ -216,28 +226,41 @@ export async function encodeWOFF2Native(
   }
   const woffEntries = transformedGlyfBytes ? orderWoff2Tables(entries) : entries
 
-  // Build concatenated, unpadded table stream — using the transformed glyf
-  // bytes when applicable, and dropping loca entirely (loca is consumed by
-  // the glyf-transform decoder).
+  // Build concatenated, unpadded table stream - using the transformed glyf
+  // bytes when applicable. A transformed loca contributes no bytes: the
+  // decoder rebuilds it from the glyf transform.
   const src = new Uint8Array(ttfBuffer)
-  const stream: number[] = []
+  const chunks: Uint8Array[] = []
   interface DirEntry { tag: string, origLength: number, transformLength?: number }
   const dirEntries: DirEntry[] = []
   for (const e of woffEntries) {
     if (transformedGlyfBytes && e.tag === 'glyf') {
-      for (let k = 0; k < transformedGlyfBytes.length; k++) stream.push(transformedGlyfBytes[k])
+      chunks.push(transformedGlyfBytes)
       dirEntries.push({ tag: 'glyf', origLength: e.origLength, transformLength: transformedGlyfBytes.length })
       continue
     }
     if (transformedGlyfBytes && e.tag === 'loca') {
-      // Transformed loca contributes 0 bytes to the stream.
       dirEntries.push({ tag: 'loca', origLength: e.origLength, transformLength: 0 })
       continue
     }
-    for (let k = 0; k < e.origLength; k++) stream.push(src[e.origOffset + k])
+    let table = src.subarray(e.origOffset, e.origOffset + e.origLength)
+    if (transformedGlyfBytes && e.tag === 'head' && table.length >= 18) {
+      // An encoder that transforms the font has to say so: bit 11 of
+      // head.flags (spec section 5, "lossless modifying transform").
+      table = table.slice()
+      table[16] |= 0x08
+    }
+    chunks.push(table)
     dirEntries.push({ tag: e.tag, origLength: e.origLength })
   }
-  const streamBytes = Uint8Array.from(stream)
+  let streamLength = 0
+  for (const chunk of chunks) streamLength += chunk.length
+  const streamBytes = new Uint8Array(streamLength)
+  let streamCursor = 0
+  for (const chunk of chunks) {
+    streamBytes.set(chunk, streamCursor)
+    streamCursor += chunk.length
+  }
   const maybeCompressed = br(streamBytes)
   const compressed = maybeCompressed instanceof Promise ? await maybeCompressed : maybeCompressed
 
@@ -298,8 +321,11 @@ export async function encodeWOFF2Native(
   return new Uint8Array(out)
 }
 
+const TTC_FLAVOR = 0x74746366 // 'ttcf'
+const WOFF2_HEADER_SIZE = 48
+
 /**
- * Decode a WOFF2 buffer to a TTF ArrayBuffer using the given Brotli
+ * Decode a WOFF2 buffer to a TTF/OTF byte array using the given Brotli
  * decompressor.
  */
 export async function decodeWOFF2Native(woff2Buffer: ArrayBuffer | Uint8Array, decompress?: BrotliDecompressor): Promise<Uint8Array> {
@@ -312,11 +338,15 @@ export async function decodeWOFF2Native(woff2Buffer: ArrayBuffer | Uint8Array, d
     : new Uint8Array(woff2Buffer)
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
 
-  const signature = view.getUint32(0, false)
-  if (signature !== WOFF2_SIGNATURE) throw new Error('not a WOFF2 font')
+  if (buf.length < WOFF2_HEADER_SIZE || view.getUint32(0, false) !== WOFF2_SIGNATURE)
+    throw new Error('not a WOFF2 font')
   const sfntVersion = view.getUint32(4, false)
+  if (sfntVersion === TTC_FLAVOR)
+    throw new Error('WOFF2 font collections (ttcf) are not supported')
   /* length */ view.getUint32(8, false)
   const numTables = view.getUint16(12, false)
+  if (numTables === 0)
+    throw new Error('WOFF2 font has no tables')
   /* reserved */ view.getUint16(14, false)
   /* totalSfntSize */ view.getUint32(16, false)
   const totalCompressedSize = view.getUint32(20, false)
@@ -328,82 +358,146 @@ export async function decodeWOFF2Native(woff2Buffer: ArrayBuffer | Uint8Array, d
   /* privOffset */ view.getUint32(40, false)
   /* privLength */ view.getUint32(44, false)
 
-  // Parse table directory
+  // Parse the table directory. Tables sit in the decompressed stream in
+  // directory order, each taking transformLength bytes (origLength when
+  // the table is not transformed).
   interface TableEntry {
     tag: string
-    origLength: number
     transformLength: number
     transformVersion: number
+    streamOffset: number
+    /** Reconstructed bytes, when they differ from the stream's. */
+    data?: Uint8Array
   }
-  let cursor = 48
+  let cursor = WOFF2_HEADER_SIZE
+  let streamLength = 0
   const entries: TableEntry[] = []
   for (let i = 0; i < numTables; i++) {
+    if (cursor >= buf.length)
+      throw new Error('WOFF2 table directory is truncated')
     const flags = buf[cursor++]
     const tableIdx = flags & 0x3F
     const transformVersion = (flags >> 6) & 0x03
     let tag: string
     if (tableIdx === 0x3F) {
+      if (cursor + 4 > buf.length)
+        throw new Error('WOFF2 table directory is truncated')
       tag = String.fromCharCode(buf[cursor], buf[cursor + 1], buf[cursor + 2], buf[cursor + 3])
       cursor += 4
     }
     else {
-      tag = WOFF2_KNOWN_TABLES[tableIdx] ?? '????'
+      tag = WOFF2_KNOWN_TABLES[tableIdx]
     }
     const { value: origLength, next } = readBase128(buf, cursor)
     cursor = next
+    // transformLength is in the file only for a transformed table. For
+    // glyf and loca version 0 IS the transform and 3 the null transform;
+    // for every other table 0 is the null transform.
+    const isGlyfOrLoca = tag === 'glyf' || tag === 'loca'
+    const isTransformed = isGlyfOrLoca ? transformVersion !== 3 : transformVersion !== 0
     let transformLength = origLength
-    if ((tag === 'glyf' || tag === 'loca') && transformVersion === 0) {
-      const { value: tl, next: next2 } = readBase128(buf, cursor)
-      transformLength = tl
-      cursor = next2
+    if (isTransformed) {
+      const { value, next: afterLength } = readBase128(buf, cursor)
+      transformLength = value
+      cursor = afterLength
     }
-    entries.push({ tag, origLength, transformLength, transformVersion })
+    const supported = isGlyfOrLoca
+      ? transformVersion === 0 || transformVersion === 3
+      : transformVersion === 0 || (tag === 'hmtx' && transformVersion === 1)
+    if (!supported)
+      throw new Error(`Unsupported WOFF2 transform version ${transformVersion} for table '${tag}'`)
+    entries.push({ tag, transformLength, transformVersion, streamOffset: streamLength })
+    streamLength += transformLength
   }
 
   // Decompress the table stream
+  if (cursor + totalCompressedSize > buf.length)
+    throw new Error('WOFF2 compressed data is truncated')
   const compressed = buf.subarray(cursor, cursor + totalCompressedSize)
   const maybe = br(compressed)
   const decompressed = maybe instanceof Promise ? await maybe : maybe
+  if (decompressed.length < streamLength)
+    throw new Error('WOFF2 table data is shorter than the table directory says')
 
-  // If the font carries the glyf/loca transform, decode it before SFNT
-  // assembly so we can splice the reconstructed bytes back into the
-  // per-table positions.
-  const transformedGlyfEntry = entries.find(e => e.tag === 'glyf' && e.transformVersion === 0)
-  let decodedGlyf: Uint8Array | null = null
-  let decodedLoca: Uint8Array | null = null
-  if (transformedGlyfEntry) {
-    // The transformed glyf bytes occupy `transformLength` bytes in the stream;
-    // walk the stream to find them.
-    let glyfStreamStart = 0
-    for (const e of entries) {
-      if (e === transformedGlyfEntry) break
-      // Each entry's stream contribution: transformed length if transformed,
-      // origLength otherwise. (Transformed loca contributes 0.)
-      if (e.tag === 'loca' && e.transformVersion === 0) continue
-      glyfStreamStart += e.transformLength
-    }
-    const transformedSlice = decompressed.subarray(glyfStreamStart, glyfStreamStart + transformedGlyfEntry.transformLength)
-    const decoded = decodeGlyfTransform(transformedSlice)
-    decodedGlyf = decoded.glyf
-    decodedLoca = decoded.loca
-    // Override the entries' origLength to match the decoded sizes.
-    transformedGlyfEntry.origLength = decodedGlyf.length
-    const locaEntry = entries.find(e => e.tag === 'loca' && e.transformVersion === 0)
-    if (locaEntry) locaEntry.origLength = decodedLoca.length
+  const streamBytes = (e: TableEntry): Uint8Array => decompressed.subarray(e.streamOffset, e.streamOffset + e.transformLength)
+  const find = (tag: string): TableEntry | undefined => entries.find(e => e.tag === tag)
+  const glyfEntry = find('glyf')
+  const locaEntry = find('loca')
+  const headEntry = find('head')
+
+  // Undo the glyf/loca transform. The two tables are transformed together
+  // or not at all, and the transformed loca is empty: it is rebuilt here.
+  const glyfIsTransformed = glyfEntry?.transformVersion === 0
+  const locaIsTransformed = locaEntry?.transformVersion === 0
+  if (glyfIsTransformed !== locaIsTransformed)
+    throw new Error('WOFF2 glyf and loca tables must be transformed together')
+  let glyfTransform: ReturnType<typeof decodeGlyfTransform> | null = null
+  if (glyfEntry && locaEntry && glyfIsTransformed) {
+    if (locaEntry.transformLength !== 0)
+      throw new Error('WOFF2 transformed loca table must be empty')
+    glyfTransform = decodeGlyfTransform(streamBytes(glyfEntry))
+    glyfEntry.data = glyfTransform.glyf
+    locaEntry.data = glyfTransform.loca
   }
 
-  // Assemble TTF
+  // head: checkSumAdjustment is recomputed below, and indexToLocFormat has
+  // to name the format of the loca table that was just rebuilt.
+  if (headEntry) {
+    const head = streamBytes(headEntry).slice()
+    if (head.length >= 54) {
+      head[8] = head[9] = head[10] = head[11] = 0
+      if (glyfTransform) {
+        head[50] = 0
+        head[51] = glyfTransform.indexFormat
+      }
+    }
+    headEntry.data = head
+  }
+
+  // Undo the hmtx transform, which drops left side bearings that equal the
+  // glyph's xMin.
+  const hmtxEntry = find('hmtx')
+  if (hmtxEntry && hmtxEntry.transformVersion === 1) {
+    const hheaEntry = find('hhea')
+    const hhea = hheaEntry ? streamBytes(hheaEntry) : null
+    if (!hhea || hhea.length < 36)
+      throw new Error('WOFF2 hmtx transform needs an hhea table')
+    const numberOfHMetrics = (hhea[34] << 8) | hhea[35]
+    let numGlyphs: number
+    let xMins: Int16Array
+    if (glyfTransform) {
+      numGlyphs = glyfTransform.numGlyphs
+      xMins = glyfTransform.xMins
+    }
+    else {
+      const maxpEntry = find('maxp')
+      const maxp = maxpEntry ? streamBytes(maxpEntry) : null
+      if (!glyfEntry || !locaEntry || !headEntry?.data || headEntry.data.length < 54 || !maxp || maxp.length < 6)
+        throw new Error('WOFF2 hmtx transform needs glyf, loca, head and maxp tables')
+      numGlyphs = (maxp[4] << 8) | maxp[5]
+      const indexFormat = (headEntry.data[50] << 8) | headEntry.data[51]
+      xMins = readGlyfXMins(streamBytes(glyfEntry), streamBytes(locaEntry), indexFormat, numGlyphs)
+    }
+    hmtxEntry.data = decodeHmtxTransform(streamBytes(hmtxEntry), numGlyphs, numberOfHMetrics, xMins)
+  }
+
+  // Assemble the sfnt: tables in directory order, records sorted by tag.
+  const tables = entries.map(e => e.data ?? streamBytes(e))
   const headerSize = 12 + numTables * 16
   let outCursor = headerSize
   const offsets: number[] = []
-  for (const e of entries) {
+  for (const table of tables) {
     offsets.push(outCursor)
-    outCursor += e.origLength
+    outCursor += table.length
     outCursor = (outCursor + 3) & ~3
   }
   const totalSize = outCursor
   const out = new ArrayBuffer(totalSize)
   const ov = new DataView(out)
+  const dstView = new Uint8Array(out)
+  for (let i = 0; i < tables.length; i++)
+    dstView.set(tables[i], offsets[i])
+
   ov.setUint32(0, sfntVersion, false)
   const entrySelector = Math.floor(Math.log2(numTables))
   const searchRange = 16 * (2 ** entrySelector)
@@ -419,32 +513,18 @@ export async function decodeWOFF2Native(woff2Buffer: ArrayBuffer | Uint8Array, d
 
   for (let k = 0; k < sortedIdx.length; k++) {
     const i = sortedIdx[k]
-    const e = entries[i]
     const recOff = 12 + k * 16
     for (let j = 0; j < 4; j++)
-      ov.setUint8(recOff + j, `${e.tag}    `.charCodeAt(j))
-    ov.setUint32(recOff + 4, 0, false) // checksum (skipped — consumer may verify)
+      ov.setUint8(recOff + j, `${entries[i].tag}    `.charCodeAt(j))
+    ov.setUint32(recOff + 4, checkSum(out, offsets[i], tables[i].length), false)
     ov.setUint32(recOff + 8, offsets[i], false)
-    ov.setUint32(recOff + 12, e.origLength, false)
+    ov.setUint32(recOff + 12, tables[i].length, false)
   }
 
-  let srcPos = 0
-  const dstView = new Uint8Array(out)
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]
-    if (e.transformVersion === 0 && e.tag === 'glyf' && decodedGlyf) {
-      dstView.set(decodedGlyf, offsets[i])
-      srcPos += e.transformLength
-    }
-    else if (e.transformVersion === 0 && e.tag === 'loca' && decodedLoca) {
-      dstView.set(decodedLoca, offsets[i])
-      // transformed loca is 0 bytes in the stream
-    }
-    else {
-      dstView.set(decompressed.subarray(srcPos, srcPos + e.origLength), offsets[i])
-      srcPos += e.origLength
-    }
-  }
+  // head.checkSumAdjustment makes the whole file sum to 0xB1B0AFBA.
+  const headIndex = entries.findIndex(e => e.tag === 'head')
+  if (headIndex >= 0 && tables[headIndex].length >= 12)
+    ov.setUint32(offsets[headIndex] + 8, (0xB1B0AFBA - checkSum(out)) >>> 0, false)
 
-  return new Uint8Array(out)
+  return dstView
 }

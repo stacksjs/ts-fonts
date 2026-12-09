@@ -330,6 +330,21 @@ describe('Native WOFF2 encoder/decoder', () => {
     const original = new TTFReader().read(ttf)
     expect(parsed.glyf.length).toBe(original.glyf.length)
     expect(parsed.name.fontFamily).toBe(original.name.fontFamily)
+    expect(parsed.glyf.map(g => g.contours ?? null)).toEqual(original.glyf.map(g => g.contours ?? null))
+  })
+
+  it('round-trips with the glyf/loca transform applied', async () => {
+    const ttf = loadBuffer('bebas.ttf')
+    const woff2 = await encodeWOFF2Native(ttf, undefined, { transformGlyf: true })
+    const plain = await encodeWOFF2Native(ttf, undefined, { transformGlyf: false })
+    expect(woff2.length).toBeLessThan(plain.length)
+
+    const decoded = await decodeWOFF2Native(woff2)
+    const parsed = new TTFReader().read(decoded.buffer.slice(decoded.byteOffset, decoded.byteOffset + decoded.byteLength) as ArrayBuffer)
+    const original = new TTFReader().read(ttf)
+    expect(parsed.glyf.length).toBe(original.glyf.length)
+    expect(parsed.glyf.map(g => g.contours ?? null)).toEqual(original.glyf.map(g => g.contours ?? null))
+    expect(parsed.glyf.map(g => g.advanceWidth)).toEqual(original.glyf.map(g => g.advanceWidth))
   })
 
   it('uses valid transform-version bits for null-transformed tables', async () => {

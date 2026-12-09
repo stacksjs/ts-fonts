@@ -12,7 +12,9 @@ import {
   useCategory,
   useShape,
 } from '../src'
+import { Reader } from '../src/io/reader'
 import type { HintingContext } from '../src/ot/hinting-interp'
+import { readGlyf } from '../src/ttf/tables/glyf'
 
 const FIXTURES = join(import.meta.dir, 'fixtures')
 
@@ -22,35 +24,53 @@ function loadBuffer(name: string): ArrayBuffer {
 }
 
 describe('WOFF2 glyf transform', () => {
-  it('encodes + decodes a TTF round-trip', () => {
-    const buf = loadBuffer('bebas.ttf')
-    const stream = encodeGlyfTransform(buf)
-    expect(stream.length).toBeGreaterThan(0)
-
-    const decoded = decodeGlyfTransform(stream)
-    expect(decoded.glyf.length).toBeGreaterThan(0)
-    expect(decoded.loca.length).toBeGreaterThan(0)
-    // indexFormat should be 0 or 1
-    expect([0, 1]).toContain(decoded.indexFormat)
-  })
-
-  it('transformed stream is smaller than raw glyf+loca', () => {
-    const buf = loadBuffer('bebas.ttf')
-    const stream = encodeGlyfTransform(buf)
-    // Find original glyf size for comparison
+  function sfntTable(buf: ArrayBuffer, wanted: string): Uint8Array {
     const view = new DataView(buf)
     const numTables = view.getUint16(4, false)
-    let glyfSize = 0
     for (let i = 0; i < numTables; i++) {
       const off = 12 + i * 16
       const tag = String.fromCharCode(view.getUint8(off), view.getUint8(off + 1), view.getUint8(off + 2), view.getUint8(off + 3))
-      if (tag === 'glyf') {
-        glyfSize = view.getUint32(off + 12, false)
-        break
-      }
+      if (tag === wanted)
+        return new Uint8Array(buf, view.getUint32(off + 8, false), view.getUint32(off + 12, false))
     }
-    // Transformed stream is typically smaller (tighter packing)
-    expect(stream.length).toBeLessThanOrEqual(glyfSize * 2)
+    throw new Error(`no ${wanted} table`)
+  }
+
+  /** Glyphs straight from glyf + loca bytes, instructions included. */
+  function rawGlyphs(glyf: Uint8Array, loca: Uint8Array, indexFormat: number): ReturnType<typeof readGlyf> {
+    const locaView = new DataView(loca.buffer, loca.byteOffset, loca.byteLength)
+    const offsets: number[] = []
+    for (let i = 0; i < loca.length / (indexFormat === 0 ? 2 : 4); i++)
+      offsets.push(indexFormat === 0 ? locaView.getUint16(i * 2, false) * 2 : locaView.getUint32(i * 4, false))
+    const glyfBuffer = glyf.buffer.slice(glyf.byteOffset, glyf.byteOffset + glyf.byteLength) as ArrayBuffer
+    return readGlyf(new Reader(glyfBuffer), 0, offsets)
+  }
+
+  it('encodes + decodes a TTF round-trip', () => {
+    for (const name of ['bebas.ttf', 'baiduHealth.ttf', 'FiraSansMedium.ttf']) {
+      const buf = loadBuffer(name)
+      const decoded = decodeGlyfTransform(encodeGlyfTransform(buf))
+      const head = sfntTable(buf, 'head')
+      const indexFormat = (head[50] << 8) | head[51]
+      expect(decoded.indexFormat).toBe(indexFormat)
+
+      // The rebuilt glyf + loca have to read back as the very same glyphs:
+      // contours, components, instructions and bounding boxes.
+      const original = rawGlyphs(sfntTable(buf, 'glyf'), sfntTable(buf, 'loca'), indexFormat)
+      const rebuilt = rawGlyphs(decoded.glyf, decoded.loca, decoded.indexFormat)
+      expect(rebuilt.length).toBe(original.length)
+      expect(original.some(g => (g.instructions?.length ?? 0) > 0)).toBe(name === 'bebas.ttf')
+      for (let i = 0; i < original.length; i++)
+        expect(rebuilt[i]).toEqual(original[i])
+    }
+  })
+
+  it('transformed stream is smaller than raw glyf+loca', () => {
+    for (const name of ['bebas.ttf', 'FiraSansMedium.ttf']) {
+      const buf = loadBuffer(name)
+      const stream = encodeGlyfTransform(buf)
+      expect(stream.length).toBeLessThan(sfntTable(buf, 'glyf').length + sfntTable(buf, 'loca').length)
+    }
   })
 })
 

@@ -35,7 +35,16 @@ Supported opcodes: stack (DUP/POP/SWAP/DEPTH/CINDEX/MINDEX/ROLL), arithmetic (AD
 
 ## WOFF2 glyf/loca transforms
 
-The native WOFF2 encoder/decoder now supports the spec-compliant glyf transform (§5.1), producing output that matches Google's reference tool byte-for-byte for most inputs.
+The native WOFF2 decoder undoes the glyf/loca transform (WOFF2 spec section 5.1) and the optional hmtx transform (section 5.4), so it reads the files Google Fonts and fontsource ship. The encoder applies the glyf/loca transform when asked to:
+
+```ts
+import { decodeWOFF2Native, encodeWOFF2Native } from 'ts-font-editor'
+
+const ttf = await decodeWOFF2Native(woff2Bytes)
+const smaller = await encodeWOFF2Native(ttfBuffer, undefined, { transformGlyf: true })
+```
+
+The transform itself is available on its own:
 
 ```ts
 import { encodeGlyfTransform, decodeGlyfTransform } from 'ts-font-editor'
@@ -47,7 +56,7 @@ const transformed = encodeGlyfTransform(ttfBuffer)
 const { glyf, loca, indexFormat } = decodeGlyfTransform(transformed)
 ```
 
-Encoding uses the triplet-encoded coordinate scheme (§5.2) with adaptive flag selection, 255UInt16 packing for point counts, and bbox bitmap for composite glyphs. The encoded stream is what gets fed to Brotli.
+Coordinates use the spec's triplet coding (section 5.2), point counts and instruction lengths use 255UInt16, and composite glyphs keep their component records, instructions and bounding boxes byte for byte. The decoder writes standard glyf records straight from the streams and rebuilds loca; simple glyphs get their bounding box from their points unless the stream carries one. Flags may be packed differently from the source font, so compare decoded fonts by their outlines, not their bytes.
 
 ## Universal Shaping Engine (USE)
 

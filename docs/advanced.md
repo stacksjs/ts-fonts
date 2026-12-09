@@ -117,7 +117,7 @@ const woff2 = await encodeWOFF2Native(ttfBuffer)
 const ttfBack = await decodeWOFF2Native(woff2)
 ```
 
-Note: uses the null glyf/loca transform (`transformVersion = 3`) — output is valid WOFF2 but ~10–15% larger than Google's transformed encoder.
+By default the encoder stores glyf and loca as they are (the null transform, `transformVersion = 3`), which is valid WOFF2. Pass `{ transformGlyf: true }` as the third argument to apply the glyf/loca transform for a smaller file. The decoder reads both forms, and a transformed hmtx table too; it refuses font collections and any other transform with an error.
 
 ## TrueType hinting helpers
 
